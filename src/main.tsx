@@ -9,4 +9,6 @@ createRoot(document.getElementById('root')!).render(
   </StrictMode>,
 )
 
-if('serviceWorker' in navigator && import.meta.env.PROD){navigator.serviceWorker.register('/sw.js').catch(()=>{})}
+// Service-worker registration + update detection live in App
+// (src/lib/pwaUpdate.ts) so a waiting update can show the in-app
+// "SafeNet update available — Update now" banner.

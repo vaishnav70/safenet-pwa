@@ -2,16 +2,21 @@ import {useCallback,useEffect,useRef,useState} from 'react';
 import MapView from './components/MapView';
 import type {State,Loc,Level,Guardian,SyncOp,Incident,Journey as JourneyT} from './lib/types';
 import {uid,validIndianPhone,haversineM,alertMessage,smsHref,waHref,mapsLink,levelName,fmtTime,normalizePhone} from './lib/utils';
-import {speak,listenOnce,recognitionSupported} from './lib/speech';
+import {speak,listenOnce,listenContinuous,recognitionSupported} from './lib/speech';
+import {tilesForArea,downloadTiles,tileCacheStats,clearTileCache,buildDispatchQueue,
+ transitionDispatch,currentDispatchStep,dispatchStateLabel,initialFallState,updateFallDetector,
+ type DispatchOutcome,type TileCacheStats} from './lib/features';
 import {
   type Session, loadSession, saveSession, sessionFromHash, fetchUser, refreshSession, signOut,
   signInWithEmail, signUpWithEmail, sendPhoneOtp, verifyPhoneOtp, googleAuthUrl, rest,
   incidentStatusForLevel, triggerTypeFor,
 } from './lib/supabase';
+import {APP_VERSION} from './lib/version';
+import {registerPwaUpdate,type PwaUpdateHandle} from './lib/pwaUpdate';
 
 const KEY='safenet-v1';
 const initial:State={profile:{name:'',phone:'',city:'',onboarded:false},guardians:[],zones:[],incidents:[],journey:null,audit:[],evidence:[],queue:[],supportQueries:[],
- settings:{triggerPhrase:'safenet madad',safeWord:'main theek hoon',duressPin:'0000',standDownPin:'1234',lang:'hi',largeText:false,highContrast:false,silenceSeconds:20}};
+ settings:{triggerPhrase:'safenet madad',safeWord:'main theek hoon',duressPin:'0000',standDownPin:'1234',lang:'hi',largeText:false,highContrast:false,silenceSeconds:20,fallDetection:false,voiceWake:false}};
 function load():State{try{const s=localStorage.getItem(KEY);if(s){const p=JSON.parse(s);return{...initial,...p,settings:{...initial.settings,...(p.settings||{})},profile:{...initial.profile,...(p.profile||{})}}}}catch{}return initial}
 type Tab='home'|'guardians'|'journey'|'places'|'vault'|'iris'|'settings';
 
@@ -27,7 +32,17 @@ export default function App(){
  const [safePoints,setSafePoints]=useState<any[]>([]);const [spMsg,setSpMsg]=useState('');
  const [syncMsg,setSyncMsg]=useState('Local data on this device');
  const [installPrompt,setInstallPrompt]=useState<any>(null);
+ const [updateAvailable,setUpdateAvailable]=useState(false);
+ const [updateDismissed,setUpdateDismissed]=useState(false);
+ const [updating,setUpdating]=useState(false);
+ const pwaUpdateRef=useRef<PwaUpdateHandle|null>(null);
  const silenceTimer=useRef<any>(null);
+ const watchIdRef=useRef<number|null>(null);const lastLocRef=useRef<Loc|null>(null);
+ const [tileStats,setTileStats]=useState<TileCacheStats|null>(null);
+ const [tileMsg,setTileMsg]=useState('');const [downloadingTiles,setDownloadingTiles]=useState(false);
+ const [perms,setPerms]=useState<{location:string;mic:string;notifications:string}>({location:'unknown',mic:'unknown',notifications:'unknown'});
+ const [fallCountdown,setFallCountdown]=useState<number|null>(null);
+ const [voiceWakeStatus,setVoiceWakeStatus]=useState('');
  const stRef=useRef(st);stRef.current=st;
  const sessionRef=useRef(session);sessionRef.current=session;
  const syncingRef=useRef(false);
@@ -42,6 +57,17 @@ export default function App(){
   const t=setInterval(()=>setNow(Date.now()),1000);return()=>{window.removeEventListener('online',f);window.removeEventListener('offline',f);clearInterval(t)}},[]);
  useEffect(()=>{document.documentElement.classList.toggle('large',st.settings.largeText);document.documentElement.classList.toggle('contrast',st.settings.highContrast)},[st.settings.largeText,st.settings.highContrast]);
  useEffect(()=>{const h=(e:any)=>{e.preventDefault();setInstallPrompt(e)};window.addEventListener('beforeinstallprompt',h);return()=>window.removeEventListener('beforeinstallprompt',h)},[]);
+ // ---- PWA auto-update: register SW, banner when a new version waits ----
+ // Tapping "Update now" posts SKIP_WAITING to the waiting worker and the
+ // page reloads once onto the new version (see src/lib/pwaUpdate.ts).
+ // "Later" only hides the banner for this visit; the update stays waiting
+ // and the banner returns next time SafeNet opens.
+ useEffect(()=>{
+  const handle=registerPwaUpdate({onUpdateAvailable:()=>{setUpdateAvailable(true);setUpdateDismissed(false)}});
+  pwaUpdateRef.current=handle;
+  return()=>{handle.dispose();if(pwaUpdateRef.current===handle)pwaUpdateRef.current=null};
+ },[]);
+ const applyPwaUpdate=()=>{setUpdating(true);pwaUpdateRef.current?.applyUpdate()};
 
  // ---- session bootstrap: OAuth return, refresh, expiry ----
  useEffect(()=>{(async()=>{
@@ -203,13 +229,19 @@ export default function App(){
    setSyncMsg('Signed out. Local data stays on this device.');};
 
  // ---- location ----
- function getLocation(watch=false){
-  if(!navigator.geolocation){setLocErr('Geolocation not supported on this device/browser.');return}
-  const ok=(p:GeolocationPosition)=>{
-   const l={lat:p.coords.latitude,lng:p.coords.longitude,accuracy:p.coords.accuracy,at:Date.now()};
-   setLoc(l);setLocErr('');
-   setSt(s=>({...s,incidents:s.incidents.map(i=>i.status==='active'?{...i,trail:[...i.trail,l].slice(-200)}:i)}));
-   // sync location point (throttled) when a journey/incident is active
+ // One shared position handler. Trail points are throttled (moved >10 m or
+ // 15 s) so GPS ticks do not churn state/localStorage; cloud sync of
+ // location points is throttled to 30 s during an incident/journey.
+ const handlePosition=useCallback((p:GeolocationPosition)=>{
+   const l:Loc={lat:p.coords.latitude,lng:p.coords.longitude,accuracy:p.coords.accuracy,at:Date.now()};
+   const prev=lastLocRef.current;
+   const moved=!prev||haversineM(prev,l)>10;
+   if(moved||!prev||l.at-prev.at>15000){lastLocRef.current=l;setLoc(l)}
+   setLocErr('');
+   if(moved||!prev||l.at-prev.at>15000)
+     setSt(s=>({...s,incidents:s.incidents.map(i=>i.status==='active'
+       &&(!i.trail.length||haversineM(i.trail[i.trail.length-1],l)>10||l.at-i.trail[i.trail.length-1].at>15000)
+       ?{...i,trail:[...i.trail,l].slice(-200)}:i)}));
    const sess=sessionRef.current;const cur=stRef.current;
    const inc=cur.incidents.find(i=>i.status==='active');
    const j=cur.journey&&['active','overdue','escalated'].includes(cur.journey.status)?cur.journey:null;
@@ -220,14 +252,112 @@ export default function App(){
        body:{user_id:sess.user.id,latitude:l.lat,longitude:l.lng,accuracy_meters:l.accuracy,
          recorded_at:new Date(l.at).toISOString()}});
    }
-  };
-  const err=(e:GeolocationPositionError)=>setLocErr('Location denied/unavailable: '+e.message+'. You can still call 112 and message guardians.');
-  if(watch)navigator.geolocation.watchPosition(ok,err,{enableHighAccuracy:true,maximumAge:10000});
-  else navigator.geolocation.getCurrentPosition(ok,err,{enableHighAccuracy:true,timeout:15000});
+ },[enqueue]);
+ const handleLocError=useCallback((e:GeolocationPositionError)=>{
+   setLocErr('Location denied/unavailable: '+e.message+'. You can still call 112 and message guardians.');
+   setPerms(p=>({...p,location:e.code===1?'denied':p.location}));
+ },[]);
+ function getLocation(){
+  if(!navigator.geolocation){setLocErr('Geolocation not supported on this device/browser.');return}
+  navigator.geolocation.getCurrentPosition(handlePosition,handleLocError,{enableHighAccuracy:true,timeout:15000});
  }
- useEffect(()=>{if(active||(st.journey&&st.journey.status==='active'))getLocation(true)},[!!active,st.journey?.status]);
+ // Continuous watch only while an incident or journey is live; the watch
+ // is always cleared on stand-down/arrival/unmount (no leaked watches).
+ const journeyLive=!!st.journey&&['active','overdue','escalated'].includes(st.journey.status);
+ useEffect(()=>{
+   if(!active&&!journeyLive)return;
+   if(!navigator.geolocation){setLocErr('Geolocation not supported on this device/browser.');return}
+   const id=navigator.geolocation.watchPosition(handlePosition,handleLocError,
+     {enableHighAccuracy:true,maximumAge:10000});
+   watchIdRef.current=id;
+   return()=>{navigator.geolocation.clearWatch(id);if(watchIdRef.current===id)watchIdRef.current=null};
+ },[!!active,journeyLive,handlePosition,handleLocError]);
+
+ // ---- permissions onboarding (location / mic / notifications) ----
+ const refreshPerms=useCallback(async()=>{
+   const next={location:'unknown',mic:'unknown',notifications:'unknown'};
+   try{
+     if(navigator.permissions?.query){
+       next.location=(await navigator.permissions.query({name:'geolocation' as PermissionName})).state;
+       try{next.mic=(await navigator.permissions.query({name:'microphone' as PermissionName})).state}catch{/* unsupported name */}
+     }
+   }catch{/* permissions API unavailable */}
+   if('Notification' in window)next.notifications=Notification.permission;
+   else next.notifications='unsupported';
+   setPerms(next);
+ },[]);
+ useEffect(()=>{refreshPerms()},[refreshPerms]);
+ const grantLocation=()=>{getLocation();setTimeout(refreshPerms,1500)};
+ const grantMic=async()=>{
+   try{
+     const stream=await navigator.mediaDevices.getUserMedia({audio:true});
+     stream.getTracks().forEach(t=>t.stop());
+     setPerms(p=>({...p,mic:'granted'}));audit('Microphone permission granted','permission_granted');
+   }catch{setPerms(p=>({...p,mic:'denied'}))}
+   refreshPerms();
+ };
+ const grantNotifications=async()=>{
+   if(!('Notification' in window)){setPerms(p=>({...p,notifications:'unsupported'}));return}
+   const r=await Notification.requestPermission();
+   setPerms(p=>({...p,notifications:r}));
+   if(r==='granted')audit('Notification permission granted','permission_granted');
+ };
+
+ // ---- offline maps ----
+ const refreshTileStats=useCallback(async()=>{setTileStats(await tileCacheStats())},[]);
+ useEffect(()=>{refreshTileStats()},[refreshTileStats]);
+ const downloadCurrentArea=async()=>{
+   if(!loc){setTileMsg('Get your location first, then download the map around you.');return}
+   if(!navigator.onLine){setTileMsg('You are offline — connect once to download this area. Cached tiles below still work.');return}
+   const tiles=tilesForArea(loc.lat,loc.lng);
+   setDownloadingTiles(true);setTileMsg(`Downloading ${tiles.length} map tiles (zoom 13–16) around you…`);
+   try{
+     const r=await downloadTiles(tiles,(done,total)=>setTileMsg(`Downloading offline map… ${done}/${total} tiles`));
+     setTileMsg(r.failed===0
+       ?`Offline map saved: ${r.saved} tiles around you (zoom 13–16). This area now works without internet.`
+       :`Saved ${r.saved}/${r.total} tiles; ${r.failed} failed (connection?). Tap download again to fill gaps.`);
+     audit(`Offline map area downloaded (${r.saved} tiles)`,'offline_map_downloaded');
+   }catch{setTileMsg('Download failed — check connection and try again.')}
+   setDownloadingTiles(false);refreshTileStats();
+ };
+ const clearOfflineMaps=async()=>{
+   await clearTileCache();setTileMsg('Cached offline maps cleared.');
+   audit('Offline map cache cleared','offline_map_cleared');refreshTileStats();
+ };
 
  // ---- incidents ----
+ // Iris auto-call dispatch: on L2+ the guardian sequence (priority order)
+ // is queued as incident_events `dispatch_requested` records + audit, for
+ // the telephony provider worker to consume when it is activated. Until
+ // then nothing is auto-connected: the UI walks the same sequence with
+ // manual Call/WhatsApp/SMS and no-answer advancing to the next guardian.
+ function queueDispatch(incidentId:string){
+  const steps=buildDispatchQueue(stRef.current.guardians);
+  if(steps.length===0)return;
+  setSt(s=>({...s,incidents:s.incidents.map(i=>i.id===incidentId
+    ?{...i,dispatch:steps,timeline:[...i.timeline,{at:Date.now(),
+      text:`Iris dispatch queued: ${steps.map(x=>x.name).join(' → ')}`}]}:i)}));
+  const sess=sessionRef.current;
+  if(sess){
+    for(const step of steps)
+      enqueue(`Iris dispatch queued: ${step.name}`,{table:'incident_events',method:'POST',
+        incidentLocalId:incidentId,body:{actor_user_id:sess.user.id,event_type:'dispatch_requested',
+        message:`dispatch:priority=${step.priority};guardian=${step.name}`
+          +(step.guardianRemoteId?`;guardian_link_id=${step.guardianRemoteId}`:'')
+          +';channel=voice;state=queued;provider=pending'}});
+  }else{
+    enqueue('Iris dispatch queued on this device — sign in to sync the sequence');
+  }
+  audit(`Iris dispatch queued (${steps.length} guardian(s), telephony provider pending)`,'dispatch_requested');
+ }
+ function dispatchTransition(guardianId:string,outcome:DispatchOutcome){
+  const inc=stRef.current.incidents.find(i=>i.status==='active');if(!inc?.dispatch)return;
+  const step=inc.dispatch.find(x=>x.guardianId===guardianId);
+  setSt(s=>({...s,incidents:s.incidents.map(i=>i.id===inc.id
+    ?{...i,dispatch:transitionDispatch(i.dispatch||[],guardianId,outcome),
+      timeline:[...i.timeline,{at:Date.now(),text:`Dispatch: ${step?.name||'guardian'} — ${dispatchStateLabel(outcome)}`}]}:i)}));
+  audit(`Dispatch ${outcome}: ${step?.name||guardianId}`,'dispatch_'+outcome.replace('-','_'));
+ }
  function startIncident(level:Level,trigger:string){
   const sess=sessionRef.current;
   const existing=stRef.current.incidents.find(i=>i.status==='active');
@@ -240,6 +370,7 @@ export default function App(){
       updated_at:new Date().toISOString()}});
     if(sess)enqueue('Incident event',{table:'incident_events',method:'POST',incidentLocalId:existing.id,
       body:{actor_user_id:sess.user.id,event_type:'escalated',message:`Escalated to ${levelName(newLevel)} (${trigger})`}});
+    if(newLevel>=2&&!existing.dispatch?.length)queueDispatch(existing.id);
   }else{
     const inc:Incident={id:uid(),startedAt:Date.now(),level,status:'active',trigger,
       timeline:[{at:Date.now(),text:`Incident started: ${levelName(level)} via ${trigger}`}],trail:loc?[loc]:[]};
@@ -256,10 +387,11 @@ export default function App(){
     }else if(!online){
       enqueue('Alert queued (offline) — share when back online');
     }
+    if(level>=2)queueDispatch(inc.id);
   }
-  getLocation(true);audit(`Incident started (${trigger})`,'incident_started');
+  audit(`Incident started (${trigger})`,'incident_started');
  }
- function standDown(reason:string){clearTimeout(silenceTimer.current);setGuardianCall(false);
+ function standDown(reason:string){clearTimeout(silenceTimer.current);setGuardianCall(false);setFallCountdown(null);
   const inc=stRef.current.incidents.find(i=>i.status==='active');
   setSt(s=>({...s,incidents:s.incidents.map(i=>i.status==='active'?{...i,status:'stood-down',endedAt:Date.now(),
     standDownReason:reason,timeline:[...i.timeline,{at:Date.now(),text:`Stood down: ${reason}`}]}:i)}));
@@ -283,10 +415,87 @@ export default function App(){
    else if(t.includes(st.settings.safeWord.toLowerCase())||t.includes('theek')||t.includes('safe'))standDown('Safe word spoken: '+t);},()=>{});
  }
  function listenForTrigger(){
+  if(st.settings.voiceWake){alert('Voice wake is already listening continuously (Settings). Say your phrase.');return}
   if(!recognitionSupported()){alert('Voice recognition not supported in this browser. Use tap triggers. Chrome on Android works best.');return}
   setListeningTrigger(true);audit('Listen-for-trigger ON (mic only while listening, this tab only)','voice_trigger_listen');
   listenOnce(st.settings.lang,t=>{setHeard(t);if(t.includes(st.settings.triggerPhrase.toLowerCase())){setListeningTrigger(false);startGuardianCall()}},()=>setListeningTrigger(false));
  }
+ // ---- fall / impact detection (consent toggle in Settings) ----
+ const fallStateRef=useRef(initialFallState());
+ const guardianCallRef=useRef(false);guardianCallRef.current=guardianCall;
+ const fallCountdownRef=useRef<number|null>(null);fallCountdownRef.current=fallCountdown;
+ useEffect(()=>{
+  if(!st.settings.fallDetection)return;
+  const onMotion=(e:DeviceMotionEvent)=>{
+   const a=e.accelerationIncludingGravity;if(!a||a.x===null||a.y===null||a.z===null)return;
+   if(fallCountdownRef.current!==null||guardianCallRef.current)return;
+   const r=updateFallDetector(fallStateRef.current,{x:a.x,y:a.y,z:a.z,at:Date.now()});
+   fallStateRef.current=r.state;
+   if(r.triggered){
+    setFallCountdown(20);
+    try{navigator.vibrate?.([300,150,300,150,500])}catch{/* unsupported */}
+    speak(stRef.current.settings.lang==='hi'
+      ?'Girna detect hua. Agar tum theek ho to "Main theek hoon" dabao. 20 second mein Guardian Call shuru hoga.'
+      :'Fall detected. If you are safe, tap I am safe. Guardian Call starts in 20 seconds.',
+      stRef.current.settings.lang);
+    audit('Fall/impact detected — 20s cancel countdown started','fall_detected');
+    if('Notification' in window&&Notification.permission==='granted'){
+      navigator.serviceWorker?.ready.then(reg=>reg.showNotification('SafeNet: fall detected',
+        {body:'Tap I am safe in SafeNet, or Guardian Call starts in 20 seconds.',tag:'safenet-fall'})).catch(()=>{});
+    }
+   }
+  };
+  window.addEventListener('devicemotion',onMotion);
+  return()=>window.removeEventListener('devicemotion',onMotion);
+ },[st.settings.fallDetection,audit]);
+ // Countdown expiry -> Guardian Call (silence there escalates to L3 dispatch).
+ useEffect(()=>{
+  if(fallCountdown===null)return;
+  if(fallCountdown<=0){setFallCountdown(null);startGuardianCall();return}
+  const t=setTimeout(()=>setFallCountdown(c=>c===null?null:c-1),1000);
+  return()=>clearTimeout(t);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+ },[fallCountdown]);
+ const toggleFallDetection=async(on:boolean)=>{
+  if(on){
+   const DME:any=(window as any).DeviceMotionEvent;
+   if(!DME){alert('Motion sensors are not available in this browser.');return}
+   if(typeof DME.requestPermission==='function'){ // iOS Safari
+    try{
+     const r=await DME.requestPermission();
+     if(r!=='granted'){alert('Motion permission denied. Fall detection stays off.');return}
+    }catch{alert('Motion permission could not be requested. Fall detection stays off.');return}
+   }
+   audit('Fall/impact detection ON (consent)','fall_detection_on');
+  }else audit('Fall/impact detection OFF','fall_detection_off');
+  setSt(s=>({...s,settings:{...s.settings,fallDetection:on}}));
+ };
+
+ // ---- continuous voice wake (consent toggle, foreground only) ----
+ useEffect(()=>{
+  if(!st.settings.voiceWake||guardianCall||decoy||listeningTrigger)return;
+  if(!recognitionSupported()){setVoiceWakeStatus('Voice recognition unsupported in this browser — tap triggers work.');return}
+  const phrase=st.settings.triggerPhrase.trim().toLowerCase();
+  if(!phrase)return;
+  const stop=listenContinuous(st.settings.lang,t=>{
+   setHeard(prev=>prev===t?prev:t);
+   if(t.includes(phrase)||t.replace(/\s/g,'').includes(phrase.replace(/\s/g,''))){audit('Voice wake phrase heard — Guardian Call','voice_wake_triggered');startGuardianCall()}
+  },status=>{
+   setVoiceWakeStatus(status==='listening'?'Listening for your phrase (this tab, foreground only).'
+    :status==='blocked'?'Microphone blocked — allow mic permission, then toggle voice wake off/on.'
+    :status==='paused'?'Paused while SafeNet is in the background — browsers cannot listen on the lock screen.'
+    :'Voice recognition unsupported in this browser.');
+  });
+  return stop;
+  // startGuardianCall is re-created each render; phrase/lang/toggles are the real deps.
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+ },[st.settings.voiceWake,st.settings.triggerPhrase,st.settings.lang,guardianCall,decoy,listeningTrigger]);
+ const toggleVoiceWake=(on:boolean)=>{
+  if(on&&!recognitionSupported()){alert('Voice recognition not supported in this browser. Chrome on Android works best.');return}
+  audit(on?'Voice wake ON (consent, foreground only)':'Voice wake OFF',on?'voice_wake_on':'voice_wake_off');
+  setSt(s=>({...s,settings:{...s.settings,voiceWake:on}}));
+ };
+
  useEffect(()=>{const j=st.journey;if(j&&j.status==='active'&&now>j.dueAt){
   setSt(s=>({...s,journey:s.journey?{...s.journey,status:'overdue'}:null}));
   const sess=sessionRef.current;
@@ -304,8 +513,12 @@ export default function App(){
      const mapped=(acks||[]).map((a:any)=>({guardianName:a.guardian_links?.guardian_name||'Guardian',
        status:a.status,note:a.note||undefined,at:Date.parse(a.created_at)}));
      const coming=mapped.find(a=>a.status==='coming'||a.status==='reached');
-     setSt(s=>({...s,incidents:s.incidents.map(i=>i.id===inc.id?{...i,acknowledgements:mapped,
-       owner:coming?.guardianName||i.owner,ackBy:coming?.guardianName||i.ackBy}:i)}));
+     setSt(s=>({...s,incidents:s.incidents.map(i=>{if(i.id!==inc.id)return i;
+       let dispatch=i.dispatch;
+       if(coming&&dispatch?.length){const step=dispatch.find(x=>x.name===coming.guardianName);
+         if(step&&step.state!=='acknowledged')dispatch=transitionDispatch(dispatch,step.guardianId,'acknowledged')}
+       return{...i,acknowledgements:mapped,dispatch,
+       owner:coming?.guardianName||i.owner,ackBy:coming?.guardianName||i.ackBy}})}));
    }catch{/* acks refresh is best-effort */}
  },[]);
  useEffect(()=>{if(active?.remoteId&&online){refreshAcks();const t=setInterval(refreshAcks,30000);return()=>clearInterval(t)}},[active?.remoteId,online,refreshAcks]);
@@ -342,6 +555,13 @@ export default function App(){
     :<button className="linkBtn" onClick={()=>setTab('settings')}>Sign in</button>}</div>
   {installPrompt&&<div className="installBar"><span>Install SafeNet on this phone for one-tap opening.</span>
    <button className="primaryBtn" onClick={async()=>{installPrompt.prompt();await installPrompt.userChoice;setInstallPrompt(null)}}>Install app</button></div>}
+  {updateAvailable&&!updateDismissed&&<div className="updateBar" role="status">
+   <span><b>SafeNet update available — Update now</b>
+    <span className="block small">SafeNet reloads once with the new version. No reinstall — your sign-in, guardians and offline maps stay. If an incident is active, tap Later until you are safe.</span></span>
+   <span className="row updateActions">
+    <button className="primaryBtn" disabled={updating} onClick={applyPwaUpdate}>{updating?'Updating…':'Update now'}</button>
+    {!updating&&<button className="updateLater" onClick={()=>setUpdateDismissed(true)}>Later</button>}
+   </span></div>}
   <div className="disclaimer">SafeNet is <b>not</b> a replacement for <b>112</b>. Automatic SMS/voice/push alerts need the provider phase — until then you confirm each message/call. <a href="tel:112"><b>Call 112</b></a></div>
   {active&&<div className="incidentBar"><b>{levelName(active.level)} active</b> since {fmtTime(active.startedAt)} · {active.trigger}
    {active.owner?<> · <b>{active.owner} is coming / owns response</b></>:<> · No guardian acknowledgement yet</>}
@@ -352,6 +572,11 @@ export default function App(){
    <p className="muted">Silence for {st.settings.silenceSeconds}s alerts guardians. {heard&&<>Heard: “{heard}”</>}</p>
    <div className="row"><button className="danger" onClick={()=>{clearTimeout(silenceTimer.current);startIncident(3,'Tapped Madad');setGuardianCall(false)}}>Madad / Help</button>
    <button className="okBtn" onClick={()=>standDown('Tapped Main theek hoon')}>Main theek hoon / I am safe</button></div></div>}
+  {fallCountdown!==null&&<div className="callCard fallCard" role="alert"><h2>Fall / impact detected</h2>
+   <p>Guardian Call starts in <b>{fallCountdown}s</b> unless you cancel. No reply there alerts your guardians.</p>
+   <div className="row"><button className="okBtn" onClick={()=>{setFallCountdown(null);audit('Fall countdown cancelled — I am safe','fall_cancelled')}}>Main theek hoon / I am safe</button>
+   <button className="danger" onClick={()=>{setFallCountdown(null);startIncident(3,'Fall/impact — tapped Help now')}}>Madad / Help now</button>
+   <a className="btn" href="tel:112">Call 112</a></div></div>}
   <main>
   {tab==='home'&&<section><h1>Namaste{st.profile.name?', '+st.profile.name:''}</h1>
    <p className="muted">Other apps send an alert. SafeNet coordinates response until you are safe.</p>
@@ -360,17 +585,63 @@ export default function App(){
     <button className="cardBtn" onClick={()=>startIncident(2,'Discreet tap trigger')}>Silent SOS (L2)<small>Discreet trigger.</small></button>
     <button className="cardBtn dangerCard" onClick={()=>startIncident(3,'Emergency trigger')}>Emergency (L3)<small>Incident + location for guardians.</small></button>
     <a className="cardBtn linkCard" href="tel:112">Call 112<small>India emergency. First in real danger.</small></a></div>
-   <div className="card"><h2>Voice trigger</h2><p>Phrase: <b>“{st.settings.triggerPhrase}”</b>. Mic only while listening in this tab — browsers cannot listen in the background; the Android app and pendant cover that.</p>
-    <button onClick={listenForTrigger} disabled={listeningTrigger}>{listeningTrigger?'Listening… say your phrase':'Listen for trigger phrase'}</button>
+   {(perms.location!=='granted'||perms.mic!=='granted'||perms.notifications==='default')&&
+   <div className="card"><h2>Safety permissions</h2>
+    <p className="muted">SafeNet only uses these with your permission. Granting now means no permission popups during an emergency.</p>
+    <div className="row between"><span>Location — incidents, journey, offline maps <b>({perms.location})</b></span>
+     {perms.location==='denied'?<span className="muted small">Blocked — allow in browser site settings</span>
+      :perms.location!=='granted'&&<button onClick={grantLocation}>Allow location</button>}</div>
+    <div className="row between"><span>Microphone — Guardian Call + voice wake <b>({perms.mic})</b></span>
+     {perms.mic==='denied'?<span className="muted small">Blocked — allow in browser site settings</span>
+      :perms.mic!=='granted'&&<button onClick={grantMic}>Allow microphone</button>}</div>
+    <div className="row between"><span>Notifications — fall/journey alerts on this phone <b>({perms.notifications})</b></span>
+     {perms.notifications==='denied'?<span className="muted small">Blocked — allow in browser site settings</span>
+      :perms.notifications==='default'&&<button onClick={grantNotifications}>Allow notifications</button>}</div>
+    <p className="muted small">Push alerts to guardians need the provider phase; notifications here are on-device alerts only. Call 112 never needs permission.</p></div>}
+   <div className="card"><h2>Voice trigger</h2><p>Phrase: <b>“{st.settings.triggerPhrase}”</b>. Mic only while listening in this tab — browsers cannot listen in the background or on the lock screen; the Android app and pendant cover that.</p>
+    {st.settings.voiceWake
+     ?<p><b>Voice wake is ON.</b> {voiceWakeStatus||'Listening for your phrase (foreground only).'} Turn it off in Settings.</p>
+     :<button onClick={listenForTrigger} disabled={listeningTrigger}>{listeningTrigger?'Listening… say your phrase':'Listen for trigger phrase'}</button>}
     {!recognitionSupported()&&<p className="muted">Voice recognition unsupported here — tap triggers work.</p>}{heard&&<p className="muted">Last heard: “{heard}”</p>}</div>
    <div className="card"><h2>Your location</h2>
     {loc?<p>{loc.lat.toFixed(5)}, {loc.lng.toFixed(5)} · ±{Math.round(loc.accuracy)} m · {fmtTime(loc.at)} · <a target="_blank" rel="noreferrer" href={mapsLink(loc.lat,loc.lng)}>Google Maps</a></p>
     :<p className="muted">Used only with your permission, for incidents/journeys/safe points.</p>}
     {locErr&&<p className="err">{locErr}</p>}
-    <div className="row"><button onClick={()=>getLocation(false)}>Get my location</button>
+    <div className="row"><button onClick={getLocation}>Get my location</button>
     <button onClick={()=>{audit('Location link copied by user','location_shared');navigator.clipboard?.writeText(loc?mapsLink(loc.lat,loc.lng):'');alert(loc?'Location link copied.':'Get location first.')}}>Copy location link</button></div>
-    <MapView loc={loc} trail={active?.trail||[]} zones={st.zones}/>
+    <MapView loc={loc} trail={active?.trail||[]} zones={st.zones} safePoints={safePoints}/>
+    <h3>Offline maps</h3>
+    <p className="muted">Download the map around you once (zoom 13–16, about 196 tiles) and it keeps working without internet — your trail, zones and safe-point markers are drawn on this device either way.</p>
+    <p>{tileStats?<>Cached map tiles: <b>{tileStats.count}</b>{tileStats.count>0?` · about ${(tileStats.bytes/1048576).toFixed(1)} MB`:''} · {online?'Online':'Offline — showing cached tiles'}</>:'Checking cached maps…'}</p>
+    {tileMsg&&<p className="muted">{tileMsg}</p>}
+    <div className="row"><button className="primaryBtn" disabled={downloadingTiles||!loc} onClick={downloadCurrentArea}>{downloadingTiles?'Downloading…':'Download current area'}</button>
+    <button disabled={downloadingTiles||!tileStats?.count} onClick={clearOfflineMaps}>Clear cached maps</button></div>
+    {!loc&&<p className="muted small">Get your location first, then download the area around you before travelling.</p>}
     {st.zones.length>0&&<ul>{st.zones.map(z=><li key={z.id}>{z.name}: {loc?(haversineM(loc,z)<=z.radiusM?'Inside':'Outside ('+Math.round(haversineM(loc,z))+' m)'):'unknown'}</li>)}</ul>}</div>
+   {active&&active.level>=2&&<div className="card"><h2>Iris auto-call dispatch</h2>
+    <p className="muted"><b>Telephony provider activation pending</b> — Iris has queued this sequence{session?' in SafeNet cloud (dispatch_requested records)':' on this device'} in guardian priority order, but no call is connected automatically yet. Tap Call / WhatsApp / SMS for the current guardian; mark <b>No answer</b> and Iris moves to the next. In immediate danger call <a href="tel:112"><b>112</b></a> first.</p>
+    {!active.dispatch?.length
+     ?<>{sortedGuardians.length===0
+        ?<p className="err">No guardians yet — add in Guardians tab, then queue dispatch.</p>
+        :<button className="primaryBtn" onClick={()=>queueDispatch(active.id)}>Queue Iris dispatch now</button>}</>
+     :<ol className="dispatchList">{active.dispatch.map(step=>{
+        const current=currentDispatchStep(active.dispatch)?.guardianId===step.guardianId;
+        return <li key={step.guardianId} className={current?'dispatchCurrent':''}>
+         <div className="row between"><span><b>#{step.priority} {step.name}</b></span>
+          <span className={'pill '+(step.state==='acknowledged'?'ok':step.state==='no-answer'?'warn':'')}>{dispatchStateLabel(step.state)}</span></div>
+         {current&&<div className="row">
+          <a className="btn" href={`tel:+${normalizePhone(step.phone)}`} onClick={()=>dispatchTransition(step.guardianId,'calling')}>Call now</a>
+          <a className="btn" target="_blank" rel="noreferrer" href={waHref(step.phone,msg)} onClick={()=>dispatchTransition(step.guardianId,'fallback')}>WhatsApp</a>
+          <a className="btn" href={smsHref(step.phone,msg)} onClick={()=>dispatchTransition(step.guardianId,'fallback')}>SMS</a>
+          <button onClick={()=>dispatchTransition(step.guardianId,'no-answer')}>No answer → next</button>
+          <button className="okBtn" onClick={()=>dispatchTransition(step.guardianId,'acknowledged')}>Guardian responded</button>
+         </div>}
+        </li>})}</ol>}
+    {(active.dispatch?.length??0)>0&&!currentDispatchStep(active.dispatch)&&
+     <p className="muted">{active.dispatch!.some(x=>x.state==='acknowledged')
+       ?'A guardian has responded — sequence complete. Stay on the call with them; call 112 if danger continues.'
+       :'Sequence finished with no response. Call 112 now and keep trying your guardians below.'}</p>}
+   </div>}
    {active&&<div className="card"><h2>Alert guardians now</h2>
     <p className="muted">Tap each guardian — the message with your live location is ready, you press send. Automatic SMS/voice/push starts with the provider phase; the incident and location trail already sync to SafeNet cloud when you are signed in.</p>
     <p className="preview">{msg}</p>{sortedGuardians.length===0&&<p className="err">No guardians yet — add in Guardians tab.</p>}
@@ -400,8 +671,10 @@ export default function App(){
   {tab==='vault'&&<Vault st={st} setSt={setSt} loc={loc} exportJSON={exportJSON}/>}
   {tab==='iris'&&<IrisPanel st={st} active={active} online={online} session={session} enqueue={enqueue} setSt={setSt}/>}
   {tab==='settings'&&<SettingsTab st={st} setSt={setSt} setDecoy={setDecoy} audit={audit}
-     session={session} onSignedIn={onSignedIn} onSignOut={doSignOut} syncMsg={syncMsg} enqueue={enqueue}/>}
+     session={session} onSignedIn={onSignedIn} onSignOut={doSignOut} syncMsg={syncMsg} enqueue={enqueue}
+     toggleFallDetection={toggleFallDetection} toggleVoiceWake={toggleVoiceWake} voiceWakeStatus={voiceWakeStatus}/>}
   </main>
+  <footer className="appFooter muted small">SafeNet v{APP_VERSION} · Your voice. Your safety. Help on the way.</footer>
   <nav>{([['home','Home'],['guardians','Guardians'],['journey','Journey'],['places','Places'],['vault','Vault'],['iris','Iris'],['settings','Settings']] as [Tab,string][]).map(([t,l])=>
    <button key={t} className={tab===t?'active':''} onClick={()=>setTab(t)}>{l}</button>)}</nav>
  </div>;
@@ -624,7 +897,7 @@ function IrisPanel({st,active,online,session,enqueue,setSt}:any){
  </section>;
 }
 
-function SettingsTab({st,setSt,setDecoy,audit,session,onSignedIn,onSignOut,syncMsg,enqueue}:any){
+function SettingsTab({st,setSt,setDecoy,audit,session,onSignedIn,onSignOut,syncMsg,enqueue,toggleFallDetection,toggleVoiceWake,voiceWakeStatus}:any){
  const s=st.settings;const upd=(p:any)=>setSt((x:State)=>({...x,settings:{...x.settings,...p}}));
  const [pinEntry,setPinEntry]=useState('');const [showAuth,setShowAuth]=useState(false);
  return <section><h1>Settings & privacy</h1>
@@ -649,9 +922,18 @@ function SettingsTab({st,setSt,setDecoy,audit,session,onSignedIn,onSignOut,syncM
   <label className="check"><input type="checkbox" checked={s.largeText} onChange={e=>upd({largeText:e.target.checked})}/> Large text</label>
   <label className="check"><input type="checkbox" checked={s.highContrast} onChange={e=>upd({highContrast:e.target.checked})}/> High contrast</label>
   <p className="muted">Location/mic only with your permission. Safe word and PINs stay on this device. No ads, no selling location, free for the girl.</p></div>
+  <div className="card"><h2>Fall detection & voice wake</h2>
+  <label className="check"><input type="checkbox" checked={!!s.fallDetection} onChange={e=>toggleFallDetection(e.target.checked)}/> Fall / impact detection</label>
+  <p className="muted">Uses this phone's motion sensor only while SafeNet is open. A hard fall starts a 20-second “I am safe” countdown, then a Guardian Call; silence there alerts guardians. iPhone asks for motion permission when you turn this on. Keep the phone on your body — a phone left on a table cannot detect your fall.</p>
+  <label className="check"><input type="checkbox" checked={!!s.voiceWake} onChange={e=>toggleVoiceWake(e.target.checked)}/> Continuous voice wake — “{s.triggerPhrase}”</label>
+  <p className="muted">Listens continuously <b>only while SafeNet is open in the foreground</b> and starts a Guardian Call when it hears your phrase (change the phrase above). Browsers cannot listen on the lock screen or in the background — that needs the Android app/pendant. Uses battery and microphone while on; turn it off anytime.{s.voiceWake&&voiceWakeStatus?' Status: '+voiceWakeStatus:''}</p>
+  </div>
   <div className="card"><h2>Duress / decoy</h2><p className="muted">Forced to open the app? The duress PIN shows plain notes and logs the event for iris.</p>
   <label>Enter PIN<input value={pinEntry} onChange={e=>setPinEntry(e.target.value)} inputMode="numeric"/></label>
   <button onClick={()=>{if(pinEntry===s.duressPin){audit('Duress PIN used — decoy shown','duress_pin');setDecoy(true)}else alert('Not the duress PIN.')}}>Open</button></div>
   <div className="card"><h2>Profile</h2><p>{st.profile.name} · {st.profile.phone} · {st.profile.city}</p>
-  <button onClick={()=>{if(confirm('Erase all SafeNet data from this device? Cloud data stays until deleted from your account.')){localStorage.removeItem(KEY);localStorage.removeItem('safenet-session');location.reload()}}}>Erase data from this device</button></div></section>;
+  <button onClick={()=>{if(confirm('Erase all SafeNet data from this device? Cloud data stays until deleted from your account.')){localStorage.removeItem(KEY);localStorage.removeItem('safenet-session');location.reload()}}}>Erase data from this device</button></div>
+  <div className="card"><h2>About SafeNet</h2>
+  <p>Version <b>{APP_VERSION}</b></p>
+  <p className="muted">When a new version is ready, a “SafeNet update available — Update now” banner appears in the app. Tap <b>Update now</b> and SafeNet reloads once with the new version — no reinstall, and your sign-in, guardians and offline maps stay. Tap Later to update next time you open SafeNet.</p></div></section>;
 }

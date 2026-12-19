@@ -19,6 +19,11 @@ h2{font-size:1.15rem}
 .syncBar{display:flex;justify-content:space-between;align-items:center;gap:10px;background:#ecfdf5;border:1px solid #99f6e4;color:#134e4a;border-radius:12px;padding:9px 12px;margin:8px 0;font-size:.92rem}
 .installBar{display:flex;justify-content:space-between;align-items:center;gap:10px;background:#0f766e;color:#fff;border-radius:12px;padding:12px;margin:10px 0}
 .installBar .primaryBtn{background:#fff;color:#0f766e;border-color:#fff}
+.updateBar{display:flex;justify-content:space-between;align-items:center;gap:10px;background:#134e4a;color:#fff;border-radius:12px;padding:12px;margin:10px 0}
+.updateBar .primaryBtn{background:#fff;color:#134e4a;border-color:#fff;white-space:nowrap}
+.updateBar .updateLater{background:transparent;color:#fff;border-color:rgba(255,255,255,.6);white-space:nowrap}
+.updateActions{flex-wrap:nowrap;margin:0}
+.appFooter{text-align:center;padding:18px 0 4px}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
 .cardBtn{display:flex;flex-direction:column;gap:6px;text-align:left;padding:18px;border-radius:16px;border:1px solid #e7e2da;background:#fff;font-size:1.05rem;font-weight:600;cursor:pointer;color:inherit;text-decoration:none}
 .cardBtn small{font-weight:400;color:#57534e}
@@ -63,3 +68,7 @@ details{margin:8px 0}summary{cursor:pointer}
 .authTabs button{flex:1}
 .authTabs button.activeTab{background:#0f766e;color:#fff;border-color:#0f766e;font-weight:700}
 @media (max-width:560px){.grid{grid-template-columns:1fr 1fr}.cardBtn{padding:14px;font-size:.98rem}nav button{font-size:.82rem;padding:12px 4px}}
+.fallCard{border-color:#b91c1c;background:#fef2f2}
+.dispatchList{list-style:none;padding:0;margin:10px 0}
+.dispatchList li{border:1px solid #e7e2da;border-radius:12px;padding:10px 12px;margin:8px 0}
+.dispatchList li.dispatchCurrent{border-color:#0f766e;background:#f0fdfa}
