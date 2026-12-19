@@ -1,0 +1,65 @@
+*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;background:#f7f5f2;color:#1c1917}
+html.large{font-size:19px}
+html.contrast body{background:#fff;color:#000}
+html.contrast .card{border:2px solid #000}
+.app{max-width:880px;margin:0 auto;padding:16px 16px 96px}
+.narrow{max-width:560px}
+header{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:8px 0}
+.brand{display:flex;align-items:center;gap:10px}
+.brand img{width:44px;height:44px;border-radius:12px;object-fit:cover}
+.block{display:block}
+h1{font-size:1.7rem;margin:.6em 0 .3em}
+h2{font-size:1.15rem}
+.muted{color:#57534e}.small{font-size:.85rem}.err{color:#b91c1c}.okText{color:#15803d}
+.card{background:#fff;border:1px solid #e7e2da;border-radius:16px;padding:16px;margin:14px 0;box-shadow:0 1px 3px rgba(0,0,0,.05)}
+.disclaimer{background:#fef3c7;border:1px solid #f59e0b;border-radius:12px;padding:12px;margin:10px 0}
+.incidentBar{background:#fee2e2;border:1px solid #ef4444;border-radius:12px;padding:12px;margin:10px 0}
+.callCard{background:#ecfdf5;border:2px solid #0f766e;border-radius:16px;padding:16px;margin:12px 0}
+.syncBar{display:flex;justify-content:space-between;align-items:center;gap:10px;background:#ecfdf5;border:1px solid #99f6e4;color:#134e4a;border-radius:12px;padding:9px 12px;margin:8px 0;font-size:.92rem}
+.installBar{display:flex;justify-content:space-between;align-items:center;gap:10px;background:#0f766e;color:#fff;border-radius:12px;padding:12px;margin:10px 0}
+.installBar .primaryBtn{background:#fff;color:#0f766e;border-color:#fff}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));gap:12px;margin:14px 0}
+.cardBtn{display:flex;flex-direction:column;gap:6px;text-align:left;padding:18px;border-radius:16px;border:1px solid #e7e2da;background:#fff;font-size:1.05rem;font-weight:600;cursor:pointer;color:inherit;text-decoration:none}
+.cardBtn small{font-weight:400;color:#57534e}
+.cardBtn.primary{background:#0f766e;color:#fff}.cardBtn.primary small{color:#ccfbf1}
+.dangerCard{background:#b91c1c;color:#fff}.dangerCard small{color:#fecaca}
+button,.btn{padding:10px 14px;border-radius:10px;border:1px solid #d6d0c7;background:#fff;cursor:pointer;font-size:1rem;color:inherit;text-decoration:none;display:inline-block}
+button:disabled{opacity:.5}
+.primaryBtn{background:#0f766e;color:#fff;border-color:#0f766e;font-weight:600}
+.danger{background:#b91c1c;color:#fff;border-color:#b91c1c;font-weight:600}
+.okBtn{background:#15803d;color:#fff;border-color:#15803d;font-weight:600}
+.wide{width:100%;padding:14px}
+.linkBtn{border:0;background:none;color:#0f766e;font-weight:600;padding:6px 2px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin:8px 0}
+.between{justify-content:space-between}
+label{display:block;margin:10px 0;font-weight:600}
+input,select,textarea{display:block;width:100%;padding:11px;margin-top:5px;border:1px solid #d6d0c7;border-radius:10px;font-size:1rem;background:#fff;color:inherit}
+.check{display:flex;gap:8px;align-items:center}.check input{width:auto}
+.map{height:320px;border-radius:14px;margin-top:12px;z-index:0}
+.preview{background:#f5f5f4;border-radius:10px;padding:12px;white-space:pre-wrap}
+.pill{font-size:.8rem;padding:3px 9px;border-radius:999px;background:#e7e5e4;white-space:nowrap}
+.pill.ok{background:#dcfce7}.pill.warn{background:#fef3c7}
+nav{position:fixed;bottom:0;left:0;right:0;background:#fff;border-top:1px solid #e7e2da;display:flex;overflow-x:auto;z-index:1000;padding-bottom:env(safe-area-inset-bottom)}
+nav button{flex:1;border:0;border-radius:0;padding:14px 6px;background:#fff;white-space:nowrap;font-size:.92rem}
+nav button.active{color:#0f766e;font-weight:700;border-top:3px solid #0f766e}
+.decoy{max-width:560px;margin:40px auto;padding:20px;font-family:Georgia,serif}
+.ghost{border:0;background:none;color:#a8a29e}
+details{margin:8px 0}summary{cursor:pointer}
+.splash{min-height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:6px;background:#f7f5f2;text-align:center;padding:24px;animation:splashIn .7s ease both}
+.splashRing{position:relative;width:176px;height:176px;display:grid;place-items:center}
+.splashRing::before,.splashRing::after{content:"";position:absolute;inset:0;border:2px solid #14b8a6;border-radius:50%;animation:ringPulse 1.8s ease-out infinite}
+.splashRing::after{animation-delay:.6s}
+.splashRing img{width:148px;height:148px;border-radius:36px;object-fit:cover;animation:logoIn .9s ease both}
+.splash h1{color:#0f766e;margin:.2em 0 0}
+.splash p{color:#57534e;margin:0}
+@keyframes logoIn{from{opacity:0;transform:scale(.82)}to{opacity:1;transform:scale(1)}}
+@keyframes ringPulse{from{opacity:.65;transform:scale(.86)}to{opacity:0;transform:scale(1.18)}}
+@keyframes splashIn{from{opacity:0}to{opacity:1}}
+.authHead{text-align:center;margin:18px 0 8px}
+.authHead img{width:104px;height:104px;border-radius:28px;object-fit:cover}
+.authHead h1{color:#0f766e;margin:.25em 0 .1em}
+.call112{display:block;text-align:center;background:#b91c1c;color:#fff;font-weight:700;text-decoration:none;border-radius:14px;padding:15px;margin:14px 0}
+.authTabs button{flex:1}
+.authTabs button.activeTab{background:#0f766e;color:#fff;border-color:#0f766e;font-weight:700}
+@media (max-width:560px){.grid{grid-template-columns:1fr 1fr}.cardBtn{padding:14px;font-size:.98rem}nav button{font-size:.82rem;padding:12px 4px}}
