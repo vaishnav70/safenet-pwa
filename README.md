@@ -53,7 +53,7 @@ SafeNet updates itself in place — you never reinstall the app:
    open SafeNet. If an incident is active, always tap Later and update
    only after you are safe.
 4. To check your version: **Settings → About SafeNet** (also shown in
-   the footer). Current version: **1.1.0**.
+   the footer). Current version: **1.1.1**.
 
 Maintainers: on every release bump the version in all three places —
 `APP_VERSION` in `src/lib/version.ts`, `"version"` in `package.json`,
@@ -127,7 +127,11 @@ Vercel can then deploy from that repo on every push.
   Google Maps share link, location points synced during journey/incident.
 - Guardian Call: Hindi/English TTS reassurance, speech recognition where
   supported, Madad / Main-theek-hoon tap fallback, silence escalation,
-  safe-word/PIN stand-down. Voice trigger phrase listening (this tab only).
+  safe-word/PIN stand-down. Voice help listening (this tab only): explicit microphone enable/test,
+  continuous interim recognition with alternatives and auto-restart,
+  visible listening status/last-heard, Hindi (hi-IN)/English (en-IN)
+  toggle, and fuzzy matching for the configurable phrase plus
+  madad/help/bachao variants.
 - L1 Check → L2 Silent SOS → L3 Emergency → L4 Critical incidents with
   timeline, escalation, stand-down reason, history + JSON export, guardian
   acknowledgements read from cloud.
@@ -191,10 +195,47 @@ Vercel can then deploy from that repo on every push.
    accept the motion prompt). Test by dropping the phone onto a bed from
    ~1 m with SafeNet open; cancel with "I am safe". Tune thresholds in
    `src/lib/features.ts` only with real-device test data.
-5. **Voice wake** — Settings → Continuous voice wake ON, set the trigger
-   phrase in the script your phone transcribes (say it once with
-   "Listen for trigger phrase" and check "Last heard"). Keep SafeNet
-   open in the foreground; it pauses in the background by design.
+5. **Voice wake** — Home → **Enable microphone** → **Test voice**, then
+   say "madad", "help", "bachao" or the trigger phrase and check
+   "Last heard" / "Voice test passed". Choose Hindi (hi-IN) or English
+   (en-IN) to match how you speak. Then Settings → Continuous voice
+   wake ON. Keep SafeNet open in the foreground; it pauses in the
+   background by design.
+
+
+## Voice help troubleshooting (v1.1.1)
+
+If calling out "madad / help / bachao" is not heard:
+
+1. Open the **deployed HTTPS** SafeNet link in **Chrome on Android**.
+   Microphone/speech recognition does not work on plain HTTP, in many
+   in-app browsers, or while the PWA is locked/backgrounded.
+2. Home → **Enable microphone** and tap **Allow**. If Chrome says the
+   microphone is blocked: tap the tune/lock icon beside the address →
+   **Permissions → Microphone → Allow**. For the installed app:
+   long-press the SafeNet icon → **App info → Permissions →
+   Microphone → Allow**. Return to SafeNet and tap **Test voice**.
+3. Keep SafeNet open in the foreground with internet on. Chrome speech
+   recognition usually needs a network connection. Speak close to the
+   phone and watch the green **Listening now** status and **Last heard**
+   text. Last heard is shown only on the phone — it is not stored or
+   synced.
+4. Pick the language you are speaking: **Hindi (hi-IN)** for
+   madad/bachao/Hinglish, **English (en-IN)** for English. SafeNet also
+   checks recognition alternatives and similar pronunciations
+   (for example "maddad", "bachaao", "safe net madad", Devanagari
+   मदद/बचाओ).
+5. Recognition sessions that end from silence/network automatically
+   restart with backoff; the status line says when it is restarting,
+   blocked, paused or unsupported.
+6. Guardian Call listening starts after the spoken prompt (so SafeNet
+   does not hear itself), keeps restarting during the answer window,
+   and the **Madad / Help** and **Main theek hoon / I am safe** tap
+   buttons always remain visible. In real danger, tap Emergency or
+   call **112** — do not wait for voice.
+7. A PWA cannot listen on the lock screen or in the background. For
+   hands-free while not using the app, use native Android Guardian
+   Mode (foreground service) or the future ring/pendant.
 
 ## Honest limits
 

@@ -72,3 +72,10 @@ details{margin:8px 0}summary{cursor:pointer}
 .dispatchList{list-style:none;padding:0;margin:10px 0}
 .dispatchList li{border:1px solid #e7e2da;border-radius:12px;padding:10px 12px;margin:8px 0}
 .dispatchList li.dispatchCurrent{border-color:#0f766e;background:#f0fdfa}
+
+.voiceStatus{display:flex;gap:9px;align-items:flex-start;background:#f0fdfa;border:1px solid #99f6e4;border-radius:12px;padding:11px 12px}
+.voiceDot{flex:0 0 auto;width:13px;height:13px;border-radius:50%;background:#a8a29e;margin-top:4px}
+.voiceDot.listening{background:#16a34a;box-shadow:0 0 0 5px #dcfce7}
+.voiceDot.starting,.voiceDot.restarting{background:#f59e0b;box-shadow:0 0 0 5px #fef3c7}
+.voiceDot.blocked,.voiceDot.unsupported,.voiceDot.error{background:#dc2626;box-shadow:0 0 0 5px #fee2e2}
+.voiceDot.paused{background:#78716c;box-shadow:0 0 0 5px #e7e5e4}

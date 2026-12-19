@@ -44,7 +44,7 @@ function setup({ controlled = true } = {}) {
 
 describe('registerPwaUpdate', () => {
   it('exports the current app version', () => {
-    expect(APP_VERSION).toBe('1.1.0');
+    expect(APP_VERSION).toBe('1.1.1');
   });
 
   it('registers /sw.js bypassing the HTTP cache', async () => {

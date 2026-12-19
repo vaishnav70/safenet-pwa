@@ -2,7 +2,7 @@ import {useCallback,useEffect,useRef,useState} from 'react';
 import MapView from './components/MapView';
 import type {State,Loc,Level,Guardian,SyncOp,Incident,Journey as JourneyT} from './lib/types';
 import {uid,validIndianPhone,haversineM,alertMessage,smsHref,waHref,mapsLink,levelName,fmtTime,normalizePhone} from './lib/utils';
-import {speak,listenOnce,listenContinuous,recognitionSupported} from './lib/speech';
+import {speak,listenOnce,listenContinuous,recognitionSupported,requestMicrophonePermission,matchesAny,matchesTriggerPhrase,matchesHelpCall,matchesSafeAnswer,voiceStatusLabel,MICROPHONE_BLOCKED_HELP,type VoiceStatusInfo} from './lib/speech';
 import {tilesForArea,downloadTiles,tileCacheStats,clearTileCache,buildDispatchQueue,
  transitionDispatch,currentDispatchStep,dispatchStateLabel,initialFallState,updateFallDetector,
  type DispatchOutcome,type TileCacheStats} from './lib/features';
@@ -43,6 +43,13 @@ export default function App(){
  const [perms,setPerms]=useState<{location:string;mic:string;notifications:string}>({location:'unknown',mic:'unknown',notifications:'unknown'});
  const [fallCountdown,setFallCountdown]=useState<number|null>(null);
  const [voiceWakeStatus,setVoiceWakeStatus]=useState('');
+ const [voiceInfo,setVoiceInfo]=useState<VoiceStatusInfo>({status:'idle',detail:'',attempt:0});
+ const [micMessage,setMicMessage]=useState('');
+ const [voiceTestActive,setVoiceTestActive]=useState(false);
+ const [voiceTestResult,setVoiceTestResult]=useState('');
+ const guardianListenStopRef=useRef<(()=>void)|null>(null);
+ const voiceTestStopRef=useRef<(()=>void)|null>(null);
+ const triggerListenStopRef=useRef<(()=>void)|null>(null);
  const stRef=useRef(st);stRef.current=st;
  const sessionRef=useRef(session);sessionRef.current=session;
  const syncingRef=useRef(false);
@@ -289,12 +296,13 @@ export default function App(){
  useEffect(()=>{refreshPerms()},[refreshPerms]);
  const grantLocation=()=>{getLocation();setTimeout(refreshPerms,1500)};
  const grantMic=async()=>{
-   try{
-     const stream=await navigator.mediaDevices.getUserMedia({audio:true});
-     stream.getTracks().forEach(t=>t.stop());
-     setPerms(p=>({...p,mic:'granted'}));audit('Microphone permission granted','permission_granted');
-   }catch{setPerms(p=>({...p,mic:'denied'}))}
+   const result=await requestMicrophonePermission();
+   setMicMessage(result.message);
+   setPerms(p=>({...p,mic:result.ok?'granted':result.state==='denied'?'denied':p.mic}));
+   if(result.ok)audit('Microphone permission granted','permission_granted');
+   else setVoiceInfo({status:result.state==='unsupported'?'unsupported':'blocked',detail:result.message,attempt:0});
    refreshPerms();
+   return result.ok;
  };
  const grantNotifications=async()=>{
    if(!('Notification' in window)){setPerms(p=>({...p,notifications:'unsupported'}));return}
@@ -391,7 +399,7 @@ export default function App(){
   }
   audit(`Incident started (${trigger})`,'incident_started');
  }
- function standDown(reason:string){clearTimeout(silenceTimer.current);setGuardianCall(false);setFallCountdown(null);
+ function standDown(reason:string){clearTimeout(silenceTimer.current);guardianListenStopRef.current?.();guardianListenStopRef.current=null;setGuardianCall(false);setFallCountdown(null);
   const inc=stRef.current.incidents.find(i=>i.status==='active');
   setSt(s=>({...s,incidents:s.incidents.map(i=>i.status==='active'?{...i,status:'stood-down',endedAt:Date.now(),
     standDownReason:reason,timeline:[...i.timeline,{at:Date.now(),text:`Stood down: ${reason}`}]}:i)}));
@@ -404,21 +412,69 @@ export default function App(){
   }
   audit('Incident stood down: '+reason,'incident_stood_down');}
  function startGuardianCall(){
-  setGuardianCall(true);setHeard('');startIncident(1,'Guardian Call check');
+  guardianListenStopRef.current?.();guardianListenStopRef.current=null;
+  voiceTestStopRef.current?.();voiceTestStopRef.current=null;setVoiceTestActive(false);
+  triggerListenStopRef.current?.();triggerListenStopRef.current=null;setListeningTrigger(false);
+  setGuardianCall(true);setHeard('');setVoiceTestResult('');startIncident(1,'Guardian Call check');
   const hi=st.settings.lang==='hi';
-  speak(hi?'Main yahin hoon, behan, aa raha hoon tujhe lene. Kya tumhe madad chahiye? Madad bolo, ya main theek hoon bolo.':'I am here, I am coming to get you. Do you need help? Say help, or say I am safe.',st.settings.lang);
-  clearTimeout(silenceTimer.current);
-  silenceTimer.current=setTimeout(()=>{startIncident(3,'No reply to Guardian Call (silence)');setGuardianCall(false);
-   speak(hi?'Koi jawab nahi mila. Guardians ko alert kar rahe hain.':'No reply. Alerting your guardians.',st.settings.lang);},st.settings.silenceSeconds*1000);
-  if(recognitionSupported())listenOnce(st.settings.lang,t=>{setHeard(t);
-   if(t.includes('madad')||t.includes('help')||t.includes('bachao')){clearTimeout(silenceTimer.current);startIncident(3,'Said madad/help');setGuardianCall(false)}
-   else if(t.includes(st.settings.safeWord.toLowerCase())||t.includes('theek')||t.includes('safe'))standDown('Safe word spoken: '+t);},()=>{});
+  const silenceMs=Math.max(5,st.settings.silenceSeconds)*1000;
+  setVoiceInfo({status:'starting',detail:'Guardian Call voice prompt playing; listening starts right after it.',attempt:0});
+  const beginListening=()=>{
+   clearTimeout(silenceTimer.current);
+   silenceTimer.current=setTimeout(()=>{
+    guardianListenStopRef.current?.();guardianListenStopRef.current=null;
+    startIncident(3,'No reply to Guardian Call (silence)');setGuardianCall(false);
+    speak(hi?'Koi jawab nahi mila. Guardians ko alert kar rahe hain.':'No reply. Alerting your guardians.',st.settings.lang);
+   },silenceMs);
+   if(!recognitionSupported()){
+    setVoiceInfo({status:'unsupported',detail:'Voice recognition unsupported in this browser. Tap Madad / Main theek hoon below.',attempt:0});
+    return;
+   }
+   guardianListenStopRef.current=listenOnce(st.settings.lang,(text,alternatives)=>{
+    setHeard(text);
+    if(matchesAny(alternatives,matchesHelpCall)){
+     clearTimeout(silenceTimer.current);guardianListenStopRef.current?.();guardianListenStopRef.current=null;
+     startIncident(3,'Said madad/help');setGuardianCall(false);
+    }else if(matchesAny(alternatives,t=>matchesSafeAnswer(t,st.settings.safeWord))){
+     standDown('Safe word spoken');
+    }
+   },()=>{},silenceMs,info=>setVoiceInfo(info));
+  };
+  speak(hi?'Main yahin hoon, behan, aa raha hoon tujhe lene. Kya tumhe madad chahiye? Madad bolo, ya main theek hoon bolo.':'I am here, I am coming to get you. Do you need help? Say help, or say I am safe.',st.settings.lang,beginListening);
  }
- function listenForTrigger(){
-  if(st.settings.voiceWake){alert('Voice wake is already listening continuously (Settings). Say your phrase.');return}
-  if(!recognitionSupported()){alert('Voice recognition not supported in this browser. Use tap triggers. Chrome on Android works best.');return}
-  setListeningTrigger(true);audit('Listen-for-trigger ON (mic only while listening, this tab only)','voice_trigger_listen');
-  listenOnce(st.settings.lang,t=>{setHeard(t);if(t.includes(st.settings.triggerPhrase.toLowerCase())){setListeningTrigger(false);startGuardianCall()}},()=>setListeningTrigger(false));
+ async function listenForTrigger(){
+  if(st.settings.voiceWake){setVoiceTestResult('Voice wake is already listening continuously. Say your phrase, “madad”, “help” or “bachao” and watch Last heard.');return}
+  if(!recognitionSupported()){setVoiceInfo({status:'unsupported',detail:'Voice recognition unsupported in this browser. Use Chrome on Android; tap triggers work.',attempt:0});return}
+  if(!(await grantMic()))return;
+  triggerListenStopRef.current?.();
+  setListeningTrigger(true);setHeard('');setVoiceTestResult('');
+  audit('Listen-for-trigger ON (mic only while listening, this tab only)','voice_trigger_listen');
+  triggerListenStopRef.current=listenOnce(st.settings.lang,(text,alternatives)=>{
+   setHeard(text);
+   if(matchesAny(alternatives,t=>matchesTriggerPhrase(t,st.settings.triggerPhrase))){
+    triggerListenStopRef.current?.();triggerListenStopRef.current=null;setListeningTrigger(false);startGuardianCall();
+   }
+  },()=>{triggerListenStopRef.current=null;setListeningTrigger(false)},30000,info=>setVoiceInfo(info));
+ }
+ async function testVoice(){
+  if(st.settings.voiceWake){setVoiceTestResult('Voice wake is already ON and listening. Say “madad”, “help”, “bachao” or your phrase — Last heard below should change.');return}
+  if(voiceTestActive){voiceTestStopRef.current?.();voiceTestStopRef.current=null;setVoiceTestActive(false);setVoiceInfo({status:'idle',detail:'',attempt:0});return}
+  if(!recognitionSupported()){setVoiceInfo({status:'unsupported',detail:'Voice recognition unsupported in this browser. Open SafeNet in Chrome on Android.',attempt:0});return}
+  if(!(await grantMic()))return;
+  triggerListenStopRef.current?.();triggerListenStopRef.current=null;setListeningTrigger(false);
+  setVoiceTestActive(true);setHeard('');setVoiceTestResult('Test listening for 15 seconds. Say “madad”, “help”, “bachao” or your trigger phrase. This test does not start an incident.');
+  audit('Voice test started (transcript shown on-device only)','voice_test_started');
+  voiceTestStopRef.current=listenOnce(st.settings.lang,(text,alternatives)=>{
+   setHeard(text);
+   if(matchesAny(alternatives,t=>matchesTriggerPhrase(t,st.settings.triggerPhrase))){
+    setVoiceTestResult('Voice test passed — SafeNet heard a help phrase. In real voice wake this starts Guardian Call.');
+    voiceTestStopRef.current?.();voiceTestStopRef.current=null;setVoiceTestActive(false);
+   }else if(matchesAny(alternatives,t=>matchesSafeAnswer(t,st.settings.safeWord))){
+    setVoiceTestResult('SafeNet heard your safe answer. Voice recognition is working.');
+   }
+  },()=>{voiceTestStopRef.current=null;setVoiceTestActive(false);
+   setVoiceTestResult(r=>r.includes('passed')||r.includes('working')?r:'Test ended. If Last heard stayed empty, check microphone permission, internet, Chrome, and speak close to the phone.');},
+  15000,info=>setVoiceInfo(info));
  }
  // ---- fall / impact detection (consent toggle in Settings) ----
  const fallStateRef=useRef(initialFallState());
@@ -473,26 +529,29 @@ export default function App(){
 
  // ---- continuous voice wake (consent toggle, foreground only) ----
  useEffect(()=>{
-  if(!st.settings.voiceWake||guardianCall||decoy||listeningTrigger)return;
-  if(!recognitionSupported()){setVoiceWakeStatus('Voice recognition unsupported in this browser — tap triggers work.');return}
-  const phrase=st.settings.triggerPhrase.trim().toLowerCase();
+  if(!st.settings.voiceWake||guardianCall||decoy||listeningTrigger||voiceTestActive)return;
+  if(!recognitionSupported()){setVoiceInfo({status:'unsupported',detail:'Voice recognition unsupported in this browser — tap triggers work.',attempt:0});setVoiceWakeStatus('Voice recognition unsupported in this browser — tap triggers work.');return}
+  const phrase=st.settings.triggerPhrase.trim();
   if(!phrase)return;
-  const stop=listenContinuous(st.settings.lang,t=>{
-   setHeard(prev=>prev===t?prev:t);
-   if(t.includes(phrase)||t.replace(/\s/g,'').includes(phrase.replace(/\s/g,''))){audit('Voice wake phrase heard — Guardian Call','voice_wake_triggered');startGuardianCall()}
-  },status=>{
-   setVoiceWakeStatus(status==='listening'?'Listening for your phrase (this tab, foreground only).'
-    :status==='blocked'?'Microphone blocked — allow mic permission, then toggle voice wake off/on.'
-    :status==='paused'?'Paused while SafeNet is in the background — browsers cannot listen on the lock screen.'
-    :'Voice recognition unsupported in this browser.');
+  const stop=listenContinuous(st.settings.lang,(text,alternatives)=>{
+   setHeard(prev=>prev===text?prev:text);
+   if(matchesAny(alternatives,t=>matchesTriggerPhrase(t,phrase))){
+    audit('Voice wake phrase heard — Guardian Call','voice_wake_triggered');startGuardianCall();
+   }
+  },(_status,info)=>{
+   setVoiceInfo(info);setVoiceWakeStatus(voiceStatusLabel(info));
   });
   return stop;
   // startGuardianCall is re-created each render; phrase/lang/toggles are the real deps.
   // eslint-disable-next-line react-hooks/exhaustive-deps
- },[st.settings.voiceWake,st.settings.triggerPhrase,st.settings.lang,guardianCall,decoy,listeningTrigger]);
- const toggleVoiceWake=(on:boolean)=>{
-  if(on&&!recognitionSupported()){alert('Voice recognition not supported in this browser. Chrome on Android works best.');return}
+ },[st.settings.voiceWake,st.settings.triggerPhrase,st.settings.lang,guardianCall,decoy,listeningTrigger,voiceTestActive]);
+ const toggleVoiceWake=async(on:boolean)=>{
+  if(on){
+   if(!recognitionSupported()){setVoiceInfo({status:'unsupported',detail:'Voice recognition not supported in this browser. Chrome on Android works best.',attempt:0});return}
+   if(!(await grantMic()))return;
+  }
   audit(on?'Voice wake ON (consent, foreground only)':'Voice wake OFF',on?'voice_wake_on':'voice_wake_off');
+  if(!on){setVoiceInfo({status:'idle',detail:'',attempt:0});setVoiceWakeStatus('');}
   setSt(s=>({...s,settings:{...s.settings,voiceWake:on}}));
  };
 
@@ -569,7 +628,10 @@ export default function App(){
    <button onClick={()=>{const p=prompt('Stand-down PIN or safe word');if(p===st.settings.standDownPin||p?.toLowerCase()===st.settings.safeWord.toLowerCase())standDown('PIN/safe word');else alert('Wrong PIN/safe word. Incident stays active.')}}>Stand down (PIN)</button></div></div>}
   {guardianCall&&<div className="callCard"><h2>Guardian Call</h2>
    <p>{st.settings.lang==='hi'?'“Main yahin hoon, behan, aa raha hoon tujhe lene. Kya tumhe madad chahiye?”':'“I am here, I am coming to get you. Do you need help?”'}</p>
-   <p className="muted">Silence for {st.settings.silenceSeconds}s alerts guardians. {heard&&<>Heard: “{heard}”</>}</p>
+   <p className="voiceStatus" role="status"><span className={'voiceDot '+voiceInfo.status}/><b>{voiceStatusLabel(voiceInfo)}</b></p>
+   <p className="muted">Say <b>madad / help / bachao</b>, or <b>main theek hoon / I am safe</b>. Silence for {st.settings.silenceSeconds}s alerts guardians. Tap buttons below always work if voice does not.</p>
+   {heard&&<p className="muted">Last heard (shown only on this phone, not stored or synced): “{heard}”</p>}
+   {voiceInfo.status==='blocked'&&<p className="err">{MICROPHONE_BLOCKED_HELP}</p>}
    <div className="row"><button className="danger" onClick={()=>{clearTimeout(silenceTimer.current);startIncident(3,'Tapped Madad');setGuardianCall(false)}}>Madad / Help</button>
    <button className="okBtn" onClick={()=>standDown('Tapped Main theek hoon')}>Main theek hoon / I am safe</button></div></div>}
   {fallCountdown!==null&&<div className="callCard fallCard" role="alert"><h2>Fall / impact detected</h2>
@@ -592,17 +654,38 @@ export default function App(){
      {perms.location==='denied'?<span className="muted small">Blocked — allow in browser site settings</span>
       :perms.location!=='granted'&&<button onClick={grantLocation}>Allow location</button>}</div>
     <div className="row between"><span>Microphone — Guardian Call + voice wake <b>({perms.mic})</b></span>
-     {perms.mic==='denied'?<span className="muted small">Blocked — allow in browser site settings</span>
-      :perms.mic!=='granted'&&<button onClick={grantMic}>Allow microphone</button>}</div>
+     <span className="row"><button className="primaryBtn" onClick={grantMic}>Enable microphone</button>
+     <button onClick={testVoice}>{voiceTestActive?'Stop voice test':'Test voice'}</button></span></div>
+    {micMessage&&<p className={perms.mic==='granted'?'okText':'err'}>{micMessage}</p>}
+    {perms.mic==='denied'&&<p className="err">{MICROPHONE_BLOCKED_HELP}</p>}
     <div className="row between"><span>Notifications — fall/journey alerts on this phone <b>({perms.notifications})</b></span>
      {perms.notifications==='denied'?<span className="muted small">Blocked — allow in browser site settings</span>
       :perms.notifications==='default'&&<button onClick={grantNotifications}>Allow notifications</button>}</div>
     <p className="muted small">Push alerts to guardians need the provider phase; notifications here are on-device alerts only. Call 112 never needs permission.</p></div>}
-   <div className="card"><h2>Voice trigger</h2><p>Phrase: <b>“{st.settings.triggerPhrase}”</b>. Mic only while listening in this tab — browsers cannot listen in the background or on the lock screen; the Android app and pendant cover that.</p>
-    {st.settings.voiceWake
-     ?<p><b>Voice wake is ON.</b> {voiceWakeStatus||'Listening for your phrase (foreground only).'} Turn it off in Settings.</p>
-     :<button onClick={listenForTrigger} disabled={listeningTrigger}>{listeningTrigger?'Listening… say your phrase':'Listen for trigger phrase'}</button>}
-    {!recognitionSupported()&&<p className="muted">Voice recognition unsupported here — tap triggers work.</p>}{heard&&<p className="muted">Last heard: “{heard}”</p>}</div>
+   <div className="card"><h2>Voice help listening</h2>
+    <p className="voiceStatus" role="status"><span className={'voiceDot '+voiceInfo.status}/><b>{voiceStatusLabel(voiceInfo)}</b></p>
+    <p>Say <b>“madad”</b>, <b>“help”</b>, <b>“bachao”</b> or your phrase <b>“{st.settings.triggerPhrase}”</b>. SafeNet checks similar pronunciations and Hindi/English variants.</p>
+    <label>Trigger phrase<input value={st.settings.triggerPhrase} onChange={e=>setSt(x=>({...x,settings:{...x.settings,triggerPhrase:e.target.value}}))}/></label>
+    <div className="row" role="group" aria-label="Voice language">
+     <span><b>Voice language:</b></span>
+     <button className={st.settings.lang==='hi'?'primaryBtn':''} aria-pressed={st.settings.lang==='hi'} onClick={()=>setSt(x=>({...x,settings:{...x.settings,lang:'hi'}}))}>Hindi (hi-IN)</button>
+     <button className={st.settings.lang==='en'?'primaryBtn':''} aria-pressed={st.settings.lang==='en'} onClick={()=>setSt(x=>({...x,settings:{...x.settings,lang:'en'}}))}>English (en-IN)</button>
+    </div>
+    <div className="row">
+     <button className="primaryBtn" onClick={grantMic}>Enable microphone</button>
+     <button onClick={testVoice}>{voiceTestActive?'Stop voice test':'Test voice'}</button>
+     {!st.settings.voiceWake&&<button onClick={listenForTrigger} disabled={listeningTrigger||voiceTestActive}>{listeningTrigger?'Listening… say madad / help':'Listen for help phrase'}</button>}
+    </div>
+    {st.settings.voiceWake&&<p><b>Continuous voice wake is ON.</b> Keep SafeNet open in the foreground. Turn it off in Settings.</p>}
+    {micMessage&&<p className={perms.mic==='granted'?'okText':'err'}>{micMessage}</p>}
+    {voiceTestResult&&<p className="preview" role="status">{voiceTestResult}</p>}
+    {heard
+      ?<p className="muted">Last heard (shown only on this phone, not stored or synced): “{heard}”</p>
+      :<p className="muted">Last heard: nothing yet. Tap Test voice, allow microphone, then speak close to the phone.</p>}
+    {!recognitionSupported()&&<p className="err">Voice recognition is unsupported in this browser. Open the HTTPS SafeNet link in Chrome on Android; tap SOS/112 still work.</p>}
+    {(voiceInfo.status==='blocked'||perms.mic==='denied')&&<p className="err">{MICROPHONE_BLOCKED_HELP}</p>}
+    <p className="muted small">Honest limit: voice listening needs SafeNet open in the foreground, Chrome, HTTPS and usually internet for speech recognition. A PWA cannot listen while locked or in the background — native Android Guardian Mode / pendant covers that. Tap Emergency or Call 112 anytime.</p>
+   </div>
    <div className="card"><h2>Your location</h2>
     {loc?<p>{loc.lat.toFixed(5)}, {loc.lng.toFixed(5)} · ±{Math.round(loc.accuracy)} m · {fmtTime(loc.at)} · <a target="_blank" rel="noreferrer" href={mapsLink(loc.lat,loc.lng)}>Google Maps</a></p>
     :<p className="muted">Used only with your permission, for incidents/journeys/safe points.</p>}
@@ -672,7 +755,7 @@ export default function App(){
   {tab==='iris'&&<IrisPanel st={st} active={active} online={online} session={session} enqueue={enqueue} setSt={setSt}/>}
   {tab==='settings'&&<SettingsTab st={st} setSt={setSt} setDecoy={setDecoy} audit={audit}
      session={session} onSignedIn={onSignedIn} onSignOut={doSignOut} syncMsg={syncMsg} enqueue={enqueue}
-     toggleFallDetection={toggleFallDetection} toggleVoiceWake={toggleVoiceWake} voiceWakeStatus={voiceWakeStatus}/>}
+     toggleFallDetection={toggleFallDetection} toggleVoiceWake={toggleVoiceWake} voiceWakeStatus={voiceWakeStatus} voiceInfo={voiceInfo} heard={heard} micMessage={micMessage} grantMic={grantMic} testVoice={testVoice} voiceTestActive={voiceTestActive} voiceTestResult={voiceTestResult}/>}
   </main>
   <footer className="appFooter muted small">SafeNet v{APP_VERSION} · Your voice. Your safety. Help on the way.</footer>
   <nav>{([['home','Home'],['guardians','Guardians'],['journey','Journey'],['places','Places'],['vault','Vault'],['iris','Iris'],['settings','Settings']] as [Tab,string][]).map(([t,l])=>
@@ -897,7 +980,7 @@ function IrisPanel({st,active,online,session,enqueue,setSt}:any){
  </section>;
 }
 
-function SettingsTab({st,setSt,setDecoy,audit,session,onSignedIn,onSignOut,syncMsg,enqueue,toggleFallDetection,toggleVoiceWake,voiceWakeStatus}:any){
+function SettingsTab({st,setSt,setDecoy,audit,session,onSignedIn,onSignOut,syncMsg,enqueue,toggleFallDetection,toggleVoiceWake,voiceWakeStatus,voiceInfo,heard,micMessage,grantMic,testVoice,voiceTestActive,voiceTestResult}:any){
  const s=st.settings;const upd=(p:any)=>setSt((x:State)=>({...x,settings:{...x.settings,...p}}));
  const [pinEntry,setPinEntry]=useState('');const [showAuth,setShowAuth]=useState(false);
  return <section><h1>Settings & privacy</h1>
@@ -918,15 +1001,22 @@ function SettingsTab({st,setSt,setDecoy,audit,session,onSignedIn,onSignOut,syncM
   <label>Silence timeout (seconds)<input type="number" min={5} max={120} value={s.silenceSeconds} onChange={e=>upd({silenceSeconds:+e.target.value})}/></label>
   <label>Voice language<select value={s.lang} onChange={e=>{upd({lang:e.target.value});
     if(session)enqueue('Profile sync',{table:'profiles',method:'PATCH',query:`id=eq.${session.user.id}`,body:{language:e.target.value}})}}>
-    <option value="hi">Hindi</option><option value="en">English</option></select></label>
+    <option value="hi">Hindi (hi-IN)</option><option value="en">English (en-IN)</option></select></label>
   <label className="check"><input type="checkbox" checked={s.largeText} onChange={e=>upd({largeText:e.target.checked})}/> Large text</label>
   <label className="check"><input type="checkbox" checked={s.highContrast} onChange={e=>upd({highContrast:e.target.checked})}/> High contrast</label>
   <p className="muted">Location/mic only with your permission. Safe word and PINs stay on this device. No ads, no selling location, free for the girl.</p></div>
   <div className="card"><h2>Fall detection & voice wake</h2>
   <label className="check"><input type="checkbox" checked={!!s.fallDetection} onChange={e=>toggleFallDetection(e.target.checked)}/> Fall / impact detection</label>
   <p className="muted">Uses this phone's motion sensor only while SafeNet is open. A hard fall starts a 20-second “I am safe” countdown, then a Guardian Call; silence there alerts guardians. iPhone asks for motion permission when you turn this on. Keep the phone on your body — a phone left on a table cannot detect your fall.</p>
-  <label className="check"><input type="checkbox" checked={!!s.voiceWake} onChange={e=>toggleVoiceWake(e.target.checked)}/> Continuous voice wake — “{s.triggerPhrase}”</label>
-  <p className="muted">Listens continuously <b>only while SafeNet is open in the foreground</b> and starts a Guardian Call when it hears your phrase (change the phrase above). Browsers cannot listen on the lock screen or in the background — that needs the Android app/pendant. Uses battery and microphone while on; turn it off anytime.{s.voiceWake&&voiceWakeStatus?' Status: '+voiceWakeStatus:''}</p>
+  <label className="check"><input type="checkbox" checked={!!s.voiceWake} onChange={e=>toggleVoiceWake(e.target.checked)}/> Continuous voice wake — “{s.triggerPhrase}”, madad, help or bachao</label>
+  <p className="voiceStatus" role="status"><span className={'voiceDot '+(voiceInfo?.status||'idle')}/><b>{voiceInfo?voiceStatusLabel(voiceInfo):voiceWakeStatus||'Voice listening is off.'}</b></p>
+  <div className="row"><button className="primaryBtn" onClick={grantMic}>Enable microphone</button>
+  <button onClick={testVoice}>{voiceTestActive?'Stop voice test':'Test voice'}</button></div>
+  {micMessage&&<p className="muted">{micMessage}</p>}
+  {voiceTestResult&&<p className="preview" role="status">{voiceTestResult}</p>}
+  {heard&&<p className="muted">Last heard (shown only on this phone, not stored or synced): “{heard}”</p>}
+  {(voiceInfo?.status==='blocked')&&<p className="err">{MICROPHONE_BLOCKED_HELP}</p>}
+  <p className="muted">Listens continuously <b>only while SafeNet is open in the foreground</b>, with automatic restart after silence/network pauses, and starts a Guardian Call when it hears your phrase or madad/help/bachao. Needs Chrome, HTTPS and usually internet. Browsers cannot listen on the lock screen or in the background — that needs the Android app/pendant. Uses battery and microphone while on; turn it off anytime.</p>
   </div>
   <div className="card"><h2>Duress / decoy</h2><p className="muted">Forced to open the app? The duress PIN shows plain notes and logs the event for iris.</p>
   <label>Enter PIN<input value={pinEntry} onChange={e=>setPinEntry(e.target.value)} inputMode="numeric"/></label>

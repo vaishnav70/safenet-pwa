@@ -4,7 +4,7 @@
 // package.json on every release: the versioned cache name purges the
 // previous shell on activate, and any byte change here is what makes
 // browsers detect the update in the first place.
-const VERSION = '1.1.0';
+const VERSION = '1.1.1';
 const CACHE = `safenet-shell-v${VERSION}`;
 // Keep in sync with TILE_CACHE_NAME / MAX_CACHED_TILES in src/lib/features.ts.
 const TILE_CACHE = 'safenet-tiles-v1';
